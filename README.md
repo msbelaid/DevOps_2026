@@ -8,6 +8,7 @@
 | 4       | Continuous integration    | [slides](04-ci/slides.pdf)       | [Lab 3](04-ci/lab.pdf)          |
 | 5       | Continuous delivery       | [slides](05-cd/slides.pdf)       | [Lab 4](05-cd/lab.pdf)          |
 | 6       | Containers with Docker    | [slides](06-docker/slides.pdf)   | [Lab 5](06-docker/lab.pdf)      |
+| 7       | Compose and Kubernetes    | [slides](07-compose-k8s/slides.pdf) | [Lab 6](07-compose-k8s/lab.pdf) |
 
 ## Build
 

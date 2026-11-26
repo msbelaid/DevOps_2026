@@ -1,0 +1,404 @@
+#+TITLE: Lab 6: From one container to many
+#+SUBTITLE: Compose, a registry and Kubernetes for the shop
+#+SETUPFILE: ../common/doc.setup
+#+OPTIONS: num:nil
+#+DATE: In pairs
+
+Two separate parts: Part 1 runs the shop with Compose and publishes its image, Part 2 runs that image on Kubernetes. The cluster for Part 2 is large to download: you create it in a second terminal at the start of Part 1.
+
+* Part 1: Compose and a registry
+
+** Start
+
+Both:
+
+#+begin_src bash
+cd ~/devops/shop                     # B: ~/devops/devops-<nameA>-<nameB>
+git switch main && git pull
+source .venv/bin/activate
+docker pull redis:7.4                # the database of Step 1
+#+end_src
+
+In a *second terminal*, both, prepare the cluster for Part 2:
+
+#+begin_src bash
+cd ~
+# kubectl, the Kubernetes client
+curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install -m 0755 kubectl /usr/local/bin/kubectl && rm kubectl
+# kind, a Kubernetes cluster inside Docker
+curl -Lo kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+sudo install -m 0755 kind /usr/local/bin/kind && rm kind
+
+kind create cluster                  # a few minutes: do not wait, start Step 1
+#+end_src
+
+** Step 1: A second service
+
+*A* is the author, *B* the reviewer.
+
+The shop will count its visits. The counter lives in Redis, a small database, in its own container. *A*:
+
+#+begin_src bash
+git switch -c compose/redis
+#+end_src
+
+Add the line ~redis==5.2.1~ to =requirements.txt=. In =app.py=, add =import socket= under =import os=, =import redis= above =from flask import Flask=, and replace the lines from =VERSION = ...= down to =@app.route("/health")= (not included) with:
+
+#+begin_src python
+VERSION = os.environ.get("VERSION", "dev")
+store = redis.Redis(
+    host=os.environ.get("REDIS_HOST", "localhost"), socket_connect_timeout=1
+)
+
+
+@app.route("/")
+def home():
+    try:
+        visits = store.incr("visits")
+    except redis.exceptions.ConnectionError:
+        visits = "unknown"
+    extra = f"<p>Visits: {visits}. Served by {socket.gethostname()}</p>"
+    return page(ITEMS, VERSION) + extra
+
+
+#+end_src
+
+Create =compose.yaml=:
+
+#+begin_src yaml
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_HOST: redis
+      VERSION: compose
+    depends_on:
+      - redis
+  redis:
+    image: redis:7.4
+#+end_src
+
+#+begin_src bash
+pip install -r requirements-dev.txt
+pytest && ruff check .
+docker compose up -d --build
+docker compose ps                    # two containers
+#+end_src
+
+Open =http://localhost:8000= and reload a few times. Then:
+
+#+begin_src bash
+docker compose logs web
+docker compose exec redis redis-cli get visits
+docker compose stop redis            # reload the page: what does it show?
+docker compose start redis
+git add requirements.txt app.py compose.yaml
+git commit -m "Count visits in Redis, run both with Compose"
+git push -u origin compose/redis
+#+end_src
+
+Pull request, review by *B*, Squash and merge, Delete branch. Both: =git switch main && git pull=.
+
+** Step 2: Keep the data
+
+*B* is the author, *A* the reviewer.
+
+*B*:
+
+#+begin_src bash
+git switch -c compose/volume
+docker compose up -d --build         # reload the page 5 times
+docker compose down
+docker compose up -d                 # reload: the counter?
+#+end_src
+
+In =compose.yaml=, replace the =redis= service with:
+
+#+begin_src yaml
+  redis:
+    image: redis:7.4
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+
+volumes:
+  redis-data:
+#+end_src
+
+The =volumes:= at the end starts at the beginning of the line, like =services:=.
+
+#+begin_src bash
+docker compose up -d                 # reload 5 times
+docker compose down && docker compose up -d   # the counter?
+docker volume ls
+docker compose down
+git commit -am "Keep Redis data in a volume"
+git push -u origin compose/volume
+#+end_src
+
+Pull request, review by *A*, merge, Delete branch. Both: =git switch main && git pull=.
+
+** Step 3: Publish the image
+
+*A* is the author, *B* the reviewer.
+
+Today CI builds the image and throws it away. It will now push it to GHCR, GitHub's registry. *A*:
+
+#+begin_src bash
+git switch -c ci/publish
+#+end_src
+
+In =.github/workflows/ci.yml=, replace the =docker= job with:
+
+#+begin_src yaml
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/shop:${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - run: docker build -t "$IMAGE" .
+      - run: docker run -d -p 8000:8000 "$IMAGE"
+      - run: curl --fail --retry 10 --retry-all-errors --retry-delay 1 http://localhost:8000/health
+      - if: github.event_name == 'push'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - if: github.event_name == 'push'
+        run: docker push "$IMAGE"
+#+end_src
+
+#+begin_src bash
+git commit -am "Push the image to GHCR after the merge"
+git push -u origin ci/publish
+#+end_src
+
+Pull request, review by *B*: in the =docker= job, the two last steps are skipped. Squash and merge, Delete branch. In the Actions tab, open the run on =main=: the push steps now run.
+
+*A*, on GitHub: your profile > Packages > =shop= > Package settings > Change visibility > Public.
+
+Both:
+
+#+begin_src bash
+git switch main && git pull
+git rev-parse --short=7 HEAD         # the tag of the image
+docker pull ghcr.io/<owner>/shop:<tag>   # <owner>: A's GitHub user, in lowercase
+docker compose down
+#+end_src
+
+** Cheat sheet
+
+#+ATTR_LATEX: :booktabs t :align ll
+| *Command*                       | *Meaning*                                        |
+|---------------------------------+--------------------------------------------------|
+| =docker compose up -d --build=  | Build and start every service, in the background |
+| =docker compose ps=, =logs web= | The containers, and what one prints              |
+| =docker compose down= (=-v=)    | Remove the containers (and the volumes)          |
+| =docker pull <image>=           | Download an image from a registry                |
+
+#+LATEX: \newpage
+
+* Part 2: Kubernetes
+
+** Start
+
+You need the image published at the end of Part 1. Both:
+
+#+begin_src bash
+cd ~/devops/shop                     # B: ~/devops/devops-<nameA>-<nameB>
+git switch main && git pull
+docker compose down                  # frees port 8000
+kubectl get nodes                    # kind-control-plane   Ready
+kind load docker-image redis:7.4     # copy the image into the cluster (if it fails, go on)
+git rev-parse --short=7 HEAD         # the tag of the image: note it
+docker pull ghcr.io/<owner>/shop:<tag>   # <owner>: A's GitHub user, in lowercase
+#+end_src
+
+** Step 4: The shop on Kubernetes
+
+*B* is the author, *A* the reviewer.
+
+*B*:
+
+#+begin_src bash
+git switch -c k8s/deploy
+mkdir k8s
+#+end_src
+
+Create =k8s/web.yaml= (replace =<owner>= and =<tag>= with yours):
+
+#+begin_src yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/<owner>/shop:<tag>
+          ports:
+            - containerPort: 8000
+          env:
+            - name: REDIS_HOST
+              value: redis
+            - name: VERSION
+              value: "<tag>"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 8000
+#+end_src
+
+Create =k8s/redis.yaml=:
+
+#+begin_src yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4
+          args: ["redis-server", "--appendonly", "yes"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redis-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+#+end_src
+
+#+begin_src bash
+kubectl apply -f k8s/
+kubectl get pods                     # 3 web, 1 redis: Running
+#+end_src
+
+In a *second terminal*: =kubectl port-forward service/web 8000:80=, and keep it open. Open =http://localhost:8000=. If the port-forward stops later, start it again.
+
+#+begin_src bash
+kubectl delete pod <one-web-pod>     # copy a name from kubectl get pods
+kubectl get pods                     # ?
+kubectl scale deployment web --replicas=5
+kubectl get pods
+kubectl delete pod -l app=redis      # reload the page: the counter?
+kubectl run tmp --rm -it --image=busybox:1.36 -- sh
+#+end_src
+
+Inside: =for i in 1 2 3 4 5 6; do wget -qO- http://web | tail -1; done=, then =exit=.
+
+#+begin_src bash
+git add k8s
+git commit -m "Run the shop on Kubernetes"
+git push -u origin k8s/deploy
+#+end_src
+
+Pull request, review by *A*, merge, Delete branch. Both: =git switch main && git pull=.
+
+** Step 5: Update and roll back
+
+*A* is the author, *B* the reviewer.
+
+*A*: =kubectl apply -f k8s/=, then in a second terminal =kubectl port-forward service/web 8000:80=.
+
+#+begin_src bash
+git switch -c price/pen
+#+end_src
+
+In =build.py=, change the price of the =Pen= to =3=. Commit, push, pull request, review by *B*, merge. Wait for the =docker= job on =main=, then:
+
+#+begin_src bash
+git switch main && git pull
+git rev-parse --short=7 HEAD         # the new tag
+#+end_src
+
+In =k8s/web.yaml=, put the new tag in =image= and =VERSION=, then:
+
+#+begin_src bash
+kubectl apply -f k8s/
+kubectl rollout status deployment/web    # reload the page: price and version?
+#+end_src
+
+A bad release:
+
+#+begin_src bash
+kubectl set image deployment/web web=ghcr.io/<owner>/shop:broken
+kubectl get pods                     # ?
+#+end_src
+
+Reload the page. Then:
+
+#+begin_src bash
+kubectl rollout undo deployment/web
+kubectl get pods
+git switch -c k8s/new-tag
+git commit -am "Deploy the new price"
+git push -u origin k8s/new-tag
+#+end_src
+
+Pull request, review by *B*, merge, Delete branch. At the end, both: =kind delete cluster= frees the memory.
+
+** Cheat sheet
+
+#+ATTR_LATEX: :booktabs t :align ll
+| *Command*                                   | *Meaning*                                       |
+|---------------------------------------------+-------------------------------------------------|
+| =kubectl apply -f k8s/=                     | Send the desired state to the cluster           |
+| =kubectl get pods= (=-o wide=)              | The pods (and their nodes)                      |
+| =kubectl describe pod <name>=               | Details and Events: why a pod does not start    |
+| =kubectl logs <pod>=                        | What a pod prints                               |
+| =kubectl port-forward service/web 8000:80=  | Reach the Service from the laptop               |
+| =kubectl scale deployment web --replicas=5= | Change the number of pods                       |
+| =kubectl rollout status=, =undo=            | Follow an update; go back to the previous one   |

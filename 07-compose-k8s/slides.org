@@ -1,0 +1,770 @@
+#+TITLE: From one container to many
+#+SUBTITLE: Compose, registries and Kubernetes
+#+SETUPFILE: ../common/slides.setup
+
+* Opening
+
+** Today's agenda
+
+1. Four problems left by lecture 6
+2. Several containers on one machine: Compose
+3. Applications that survive containers
+4. The image travels: registries
+5. Many containers on many machines: Kubernetes
+6. Wrap-up
+
+#+BEAMER: \vfill
+#+begin_keyblock
+Today's question: one container runs well. */Why/* is that not enough to run a real application?
+#+end_keyblock
+
+** Where we stopped
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+- Lecture 6: the shop is *one* image, built and checked by CI
+- Then the image is thrown away with the runner
+- And the shop now needs to remember things: a *database*
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+#+BEAMER: \pause
+
+#+ATTR_LATEX: :booktabs t :align p{6.6cm} :font \small
+| *Questions nobody has answered yet*                 |
+|-----------------------------------------------------|
+| How do two containers find each other?              |
+| Where does the data go when a container is removed? |
+| How does the tested image reach a server?           |
+| What if that server dies, or the traffic triples?   |
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_warnblock
+Docker solved "same environment everywhere". It did not solve "several services, on several machines, all the time".
+#+end_warnblock
+
+** Four problems, four answers
+
+#+ATTR_LATEX: :booktabs t :align p{6.4cm}p{3cm}p{3.2cm} :font \small
+| *Problem*                                     | *Answer*        | *Scale*              |
+|-----------------------------------------------+-----------------+----------------------|
+| Several containers must work together         | Compose         | One machine          |
+| Data must outlive containers                  | Volumes         | One machine          |
+| The tested image must reach the servers       | A registry      | Between machines     |
+| Many copies, many servers, nobody awake       | Kubernetes      | Many machines        |
+
+#+BEAMER: \vfill
+#+begin_keyblock
+Each tool answers one problem. Learn the problem first: the tool then makes sense, and you will recognise the next tool that answers it.
+#+end_keyblock
+
+* Several containers: Compose
+
+** A real application is several services
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.45
+:END:
+
+- The shop counts its visits in *Redis*, a small database
+- Two containers: =web= and =redis=
+- The address of Redis comes from outside: =REDIS_HOST= (lecture 6)
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.55
+:END:
+
+#+BEAMER: \scriptsize
+#+begin_example
+docker network create shopnet
+docker run -d --name redis \
+    --network shopnet redis:7.4
+docker build -t shop .
+docker run -d --name shop \
+    --network shopnet -p 8000:8000 \
+    -e REDIS_HOST=redis shop
+#+end_example
+#+BEAMER: \normalsize
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_warnblock
+A network, two commands, an order, five flags. Every newcomer must type them right: the install document of lecture 6, again.
+#+end_warnblock
+
+** Compose: the application in one file
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.45
+:END:
+
+#+BEAMER: \scriptsize
+#+begin_example
+# compose.yaml
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_HOST: redis
+    depends_on:
+      - redis
+  redis:
+    image: redis:7.4
+#+end_example
+#+BEAMER: \normalsize
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.55
+:END:
+
+- Why a file? Same reasons as the Dockerfile: *versioned*, *reviewed*, one command for everybody
+- One *service* = one container
+- The service name is its *address*: =redis=
+- Compose creates the network and the containers
+- =docker compose up=: start everything. =down=: remove everything
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_keyblock
+The Dockerfile describes one image. =compose.yaml= describes the *whole application*.
+#+end_keyblock
+
+** Declarative: describe the result
+
+#+ATTR_LATEX: :booktabs t :align p{6cm}p{6.4cm} :font \small
+| *Imperative (lecture 6)*                | *Declarative (Compose)*                     |
+|-----------------------------------------+---------------------------------------------|
+| A list of orders: create, run, run      | A description: "these two services"         |
+| Run it twice: errors, name taken        | Run =up= twice: nothing to do               |
+| Change a flag: stop, remove, run again  | Edit the file, =up=: only the change is applied |
+| The state lives in someone's terminal   | The state is in a file, in Git              |
+
+#+BEAMER: \vfill
+#+begin_keyblock
+Remember this word: Kubernetes takes the same idea much further.
+#+end_keyblock
+
+** Started is not ready
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+- =depends_on= starts Redis *before* the web app
+- But a started container is not a ready database
+- The first requests can fail
+
+#+BEAMER: \pause
+
+- Two answers, both needed:
+  - a *health check*: wait until Redis answers
+  - an app that *tolerates* a missing database
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+#+BEAMER: \scriptsize
+#+begin_example
+  web:
+    depends_on:
+      redis:
+        condition: service_healthy
+  redis:
+    image: redis:7.4
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+#+end_example
+#+BEAMER: \normalsize
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_keyblock
+In production, the database can restart at any time. An app that only works if everything starts in order is fragile.
+#+end_keyblock
+
+** Volumes: data that outlives containers
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+- Lecture 6: =docker rm= deletes the container's files
+- =docker compose down=, then =up=: the visit counter is back to 1
+- Updating the database would delete the data
+
+#+BEAMER: \pause
+
+- A *named volume*: storage managed by Docker, outside any container
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+#+BEAMER: \scriptsize
+#+begin_example
+  redis:
+    image: redis:7.4
+    command: ["redis-server",
+              "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+
+volumes:
+  redis-data:
+#+end_example
+#+BEAMER: \normalsize
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_keyblock
+Containers are disposable, data is not: keep them apart.
+#+end_keyblock
+#+begin_warnblock
+=docker compose down -v= also deletes the volumes. Read it twice before you type it.
+#+end_warnblock
+
+* Applications that survive containers
+
+** Five bugs, five habits
+
+- Containers are started, stopped, copied and moved *all the time*
+- Some applications survive that. Others break in strange ways
+
+#+ATTR_LATEX: :booktabs t :align p{7.4cm}p{5.2cm} :font \footnotesize
+| *The bug*                                              | *The habit that prevents it*   |
+|--------------------------------------------------------+--------------------------------|
+| A password in the code ends up in Git and in the image | Configuration from outside     |
+| Three copies of the app, three different counters      | State in a backing service     |
+| Logs written in a file, lost with the container        | Write to stdout                |
+| SQLite on the laptop, PostgreSQL in production         | Same services everywhere       |
+| The app needs two minutes to start after a crash       | Start fast, stop cleanly       |
+
+#+BEAMER: \vfill
+#+begin_keyblock
+With these habits, an app can be stopped, copied and moved without anyone noticing. That is exactly what Kubernetes will do to it.
+#+end_keyblock
+
+* The image travels: registries
+
+** The missing link
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+- Lecture 6: CI builds and checks the image, then it dies with the runner
+- A server that builds its own image runs an image *nobody tested*
+- "Build once, deploy everywhere" (lecture 5) is broken
+
+#+BEAMER: \pause
+
+- A *registry*: a store of images. CI *pushes* the tested image; servers *pull* exactly that one
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+#+begin_export latex
+\begin{tikzpicture}[
+  s/.style={draw, rounded corners, minimum width=2.2cm, minimum height=0.8cm, align=center, font=\small},
+  arr/.style={-Stealth, very thick}]
+  \node[s, fill=accent!25] (ci) at (0,2) {CI\\ \scriptsize builds, tests};
+  \node[s, fill=devcol!15] (r) at (0,0) {Registry\\ \scriptsize \texttt{ghcr.io}};
+  \node[s, fill=green!20] (s1) at (3.6,1) {Server 1};
+  \node[s, fill=green!20] (s2) at (3.6,0) {Server 2};
+  \node[s, fill=green!20] (s3) at (3.6,-1) {Laptop};
+  \draw[arr] (ci) -- node[left, font=\scriptsize\ttfamily]{push} (r);
+  \draw[arr] (r) -- node[above, font=\scriptsize\ttfamily, sloped]{pull} (s1.west);
+  \draw[arr] (r) -- (s2.west);
+  \draw[arr] (r) -- (s3.west);
+\end{tikzpicture}
+#+end_export
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_keyblock
+A registry is to images what GitHub is to code: one place, every version, a name for each.
+#+end_keyblock
+
+** Image names
+
+#+begin_center
+\Large =ghcr.io/ali/shop:4b23633=
+
+#+BEAMER: \vspace{0.2cm}
+\small registry \quad / \quad owner \quad / \quad name \quad : \quad tag
+#+end_center
+
+#+BEAMER: \vfill
+
+- =redis:7.4= is short for =docker.io/library/redis:7.4=: Docker Hub, the default registry
+- GHCR (=ghcr.io=), GitHub's registry: free for public images, next to the code
+- Names are *lowercase*: the user =Ali= pushes to =ghcr.io/ali/...=
+- Only changed layers are uploaded: the layers of lecture 6 again
+
+#+begin_keyblock
+The tag is the commit: "what runs on this server?" has an exact answer.
+#+end_keyblock
+
+** CI pushes the image
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.6
+:END:
+
+#+BEAMER: \tiny
+#+begin_example
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/shop:${GITHUB_SHA::7}"
+               >> "$GITHUB_ENV"
+      - run: docker build -t "$IMAGE" .
+      # ... smoke test as in lab 5 ...
+      - if: github.event_name == 'push'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login
+               ghcr.io -u "${{ github.actor }}" --password-stdin
+      - if: github.event_name == 'push'
+        run: docker push "$IMAGE"
+#+end_example
+#+BEAMER: \normalsize
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.4
+:END:
+
+- =packages: write=: this job may push, nothing more (least privilege)
+- =GITHUB_TOKEN=: created for this run, expires with it. No password to store
+- Push only after the merge: pull requests are *checked*, only reviewed code is *published*
+- =,,=: lowercase; =::7=: short commit ID
+
+* Many containers on many machines: Kubernetes
+
+** One server is not enough
+
+#+ATTR_LATEX: :booktabs t :align p{3.9cm}p{4.3cm}p{5.2cm} :font \footnotesize
+| *What happens*         | *Compose on one server*   | *What we want*                     |
+|------------------------+---------------------------+------------------------------------|
+| The server dies        | Shop down until someone acts | Containers moved to another server |
+| A crash at night       | Restarted there, maybe    | Watched and restarted, anywhere    |
+| Traffic triples        | Copies started by hand    | Change one number, load balanced   |
+| A new version          | Stop, start: downtime     | Rolling update, rollback           |
+| Ten servers            | Which one has room?       | A scheduler decides                |
+
+#+BEAMER: \vfill
+#+begin_warnblock
+Each line needs a human, at any hour. Ten servers by hand are snowflakes again (lecture 6).
+#+end_warnblock
+
+** Desired state
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+- You do not give orders: you describe the *result*
+  - "3 copies of =shop:4b23633= must run"
+- Kubernetes *compares* reality with it, and *fixes* the difference, again and again
+- Like a thermostat: you set 22 degrees; you do not say "heat for ten minutes"
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+#+begin_export latex
+\begin{center}
+\begin{tikzpicture}[
+  s/.style={draw, rounded corners, minimum width=2.4cm, minimum height=0.8cm, align=center, font=\small},
+  arr/.style={-Stealth, very thick}]
+  \node[s, fill=devcol!15] (d) at (0,2.2) {Desired\\ \scriptsize 3 copies};
+  \node[s, fill=green!20] (o) at (0,0) {Observed\\ \scriptsize 2 copies};
+  \node[s, fill=accent!25] (a) at (3.2,1.1) {Act\\ \scriptsize start 1 copy};
+  \draw[arr] (d) -- node[left, font=\scriptsize]{compare} (o);
+  \draw[arr] (o) -- (a);
+  \draw[arr] (a) -- (d);
+\end{tikzpicture}
+\end{center}
+#+end_export
+
+*** Conclusion
+:PROPERTIES:
+:BEAMER_env: ignoreheading
+:END:
+
+#+BEAMER: \vfill
+#+begin_keyblock
+One loop answers every line of the last slide: a crash, a dead server, a new number of copies, a new version.
+#+end_keyblock
+
+** Kubernetes
+
+- Google ran its services on an internal system, Borg, for ten years
+- 2014: Google publishes an open-source successor, *Kubernetes* ("helmsman" in Greek; *K8s*)
+- Since 2015 it belongs to a foundation (CNCF), not to one company
+- Today: the standard way to run containers on many machines, in every cloud and on premises
+
+#+BEAMER: \vfill
+#+begin_warnblock
+Powerful, and complex. Running a cluster is a job in itself: clouds sell it managed (GKE, EKS, AKS).
+#+end_warnblock
+
+** Inside a cluster
+
+#+begin_export latex
+\begin{center}
+\begin{tikzpicture}[
+  c/.style={draw, rounded corners, minimum width=2.3cm, minimum height=0.6cm, align=center, font=\scriptsize},
+  arr/.style={-Stealth, thick}]
+  \node[c, fill=gray!10] (k) at (-1.2,1.6) {\texttt{kubectl}\\ you};
+  \draw[rounded corners, thick, fill=devcol!5] (1,0) rectangle (6.4,3.2);
+  \node[font=\small\bfseries, anchor=north west] at (1,3.2) {Control plane};
+  \node[c, fill=devcol!20] (api) at (2.4,1.6) {API server};
+  \node[c, fill=devcol!10] (etcd) at (5,2.4) {etcd: the state};
+  \node[c, fill=devcol!10] (sch) at (5,1.6) {Scheduler};
+  \node[c, fill=devcol!10] (ctl) at (5,0.8) {Controllers};
+  \draw[arr] (k) -- node[above, font=\tiny]{YAML} (api);
+  \draw[thick] (api) -- (etcd.west); \draw[thick] (api) -- (sch.west); \draw[thick] (api) -- (ctl.west);
+  \foreach \y/\n in {2.4/1,0.8/2} {
+    \draw[rounded corners, thick, fill=green!5] (7.2,\y-0.75) rectangle (11.8,\y+0.75);
+    \node[font=\scriptsize\bfseries, anchor=north west] at (7.2,\y+0.75) {Node \n};
+    \node[c, fill=green!20, minimum width=1.5cm] at (8.2,\y-0.15) {kubelet};
+    \node[c, fill=accent!25, minimum width=0.9cm] at (9.9,\y-0.15) {pod};
+    \node[c, fill=accent!25, minimum width=0.9cm] at (11,\y-0.15) {pod};
+    \draw[arr] (api.east) ++(0,0) -- (7.2,\y);
+  }
+\end{tikzpicture}
+\end{center}
+#+end_export
+
+- *API server*: the only door. You and every component talk to it
+- *etcd*: the database of desired and observed state. *Controllers*: the loops that fix differences
+- *Scheduler*: chooses a node for each new pod. *kubelet*: starts the pods of its node
+
+** Pods and Deployments
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.45
+:END:
+
+#+BEAMER: \tiny
+#+begin_example
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/ali/shop:4b23633
+          ports:
+            - containerPort: 8000
+          env:
+            - name: REDIS_HOST
+              value: redis
+#+end_example
+#+BEAMER: \normalsize
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.55
+:END:
+
+- *Pod*: the smallest thing Kubernetes runs, usually one container. Disposable
+- A pod alone: deleted, nobody brings it back
+- *Deployment*: "keep 3 pods like this one alive"
+- =template=: the blueprint of each pod, close to a Compose service
+- =selector= and =labels=: how the Deployment finds *its* pods
+
+#+begin_keyblock
+=kubectl apply -f web.yaml=: send the desired state. Kubernetes does the rest.
+#+end_keyblock
+
+** Self-healing and scaling
+
+#+BEAMER: \small
+#+begin_example
+kubectl apply -f k8s/web.yaml
+kubectl get pods -o wide                  # 3 pods, spread over the nodes
+kubectl delete pod web-7d9c-x2kqp         # "kill" one
+kubectl get pods                          # a new one already replaces it
+kubectl scale deployment web --replicas=5 # 5 pods
+#+end_example
+#+BEAMER: \normalsize
+
+- Nobody restarted the pod: the controller saw 2 instead of 3, and acted
+- A dead *node*: same loop, its pods are recreated on the other nodes
+- =scale= is an order, good to experiment. In real life: change =replicas= in the file, commit, apply
+
+#+begin_keyblock
+The file in Git is the truth. The cluster is kept equal to it.
+#+end_keyblock
+
+** Services: one stable address
+
+*** Left
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+#+begin_export latex
+\begin{tikzpicture}[
+  s/.style={draw, rounded corners, minimum width=1.9cm, minimum height=0.7cm, align=center, font=\scriptsize},
+  arr/.style={-Stealth, thick}]
+  \node[s, fill=gray!10] (c) at (0,1) {Client};
+  \node[s, fill=devcol!20] (sv) at (2.6,1) {Service \texttt{web}\\ port 80};
+  \node[s, fill=accent!25] (p1) at (5.4,2) {pod\\ \tiny 10.244.1.7:8000};
+  \node[s, fill=accent!25] (p2) at (5.4,1) {pod\\ \tiny 10.244.2.3:8000};
+  \node[s, fill=accent!25] (p3) at (5.4,0) {pod\\ \tiny 10.244.1.9:8000};
+  \draw[arr] (c) -- (sv);
+  \draw[arr] (sv) -- (p1.west); \draw[arr] (sv) -- (p2.west); \draw[arr] (sv) -- (p3.west);
+\end{tikzpicture}
+#+end_export
+
+#+BEAMER: \scriptsize
+#+begin_example
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 8000
+#+end_example
+#+BEAMER: \normalsize
+
+*** Right
+:PROPERTIES:
+:BEAMER_col: 0.5
+:END:
+
+- Why? Pods die and come back with *new IPs*, and there are several
+- A *Service*: one name, one address, requests spread over the pods
+- It finds its pods by *label*, like the Deployment
+- Inside the cluster, =web= and =redis= are DNS names: same as Compose
+- =port=: what clients call; =targetPort=: the pod's port
+
+** Storage and configuration
+
+#+ATTR_LATEX: :booktabs t :align p{3.8cm}p{2.6cm}p{6.8cm} :font \footnotesize
+| *Kubernetes*              | *In Compose*        | *Why*                                                     |
+|---------------------------+---------------------+-----------------------------------------------------------|
+| PersistentVolumeClaim     | named volume        | Data must survive the pod: "I need 1 GB of disk"          |
+| ConfigMap                 | =environment:=      | Same image, settings per environment                      |
+| Secret                    | =.env= file         | Same, with restricted access, kept out of Git             |
+
+#+BEAMER: \vfill
+
+- The cluster answers the claim: a local disk here, a network disk in a cloud
+- Pods receive ConfigMaps and Secrets as environment variables: the app does not change
+
+#+begin_warnblock
+A Secret is only encoded in base64, not encrypted: anyone who can read it, can decode it.
+#+end_warnblock
+
+** Rolling updates
+
+#+begin_export latex
+\begin{center}
+\begin{tikzpicture}[p/.style={draw, rounded corners, minimum width=0.9cm, minimum height=0.5cm, font=\tiny}]
+  \foreach \row/\o/\n/\lab in {0/3/0/start, 1/3/1/{1 new}, 2/2/2/{2 new}, 3/0/3/done} {
+    \node[font=\scriptsize, anchor=east] at (-0.3,-\row*0.7) {\lab};
+    \foreach \i in {1,...,\o} { \ifnum\o>0 \node[p, fill=gray!25] at (\i*1.05-1,-\row*0.7) {v1}; \fi }
+    \foreach \i in {1,...,\n} { \ifnum\n>0 \node[p, fill=green!30] at (\o*1.05+\i*1.05-1,-\row*0.7) {v2}; \fi }
+  }
+\end{tikzpicture}
+\end{center}
+#+end_export
+
+#+BEAMER: \small
+#+begin_example
+kubectl set image deployment/web web=ghcr.io/ali/shop:9f1e2aa
+kubectl rollout status deployment/web
+kubectl rollout undo deployment/web       # back to the previous version
+#+end_example
+#+BEAMER: \normalsize
+
+- New pods start; an old pod stops only when a new one is *ready*: no downtime
+- A broken version never becomes ready: the old pods keep serving
+
+#+begin_keyblock
+The rolling update of lecture 5, done for you, with a rollback in one command.
+#+end_keyblock
+
+** Probes: running is not working
+
+#+ATTR_LATEX: :booktabs t :align p{2.6cm}p{4.6cm}p{5.4cm} :font \small
+| *Probe*    | *Question*                       | *If it fails*                                  |
+|------------+----------------------------------+------------------------------------------------|
+| Readiness  | May I send traffic to this pod?  | Removed from the Service, not restarted        |
+| Liveness   | Is this pod stuck?               | Restarted                                      |
+
+#+BEAMER: \vfill
+
+- Why? A process can run and not answer: still starting, or stuck
+- Both call an endpoint like =/health= (lab 5)
+- *Requests* and *limits*: how much CPU and memory a pod needs, and may use (the cgroups of lecture 6). The scheduler places pods with them
+
+#+begin_warnblock
+Never check the database in a liveness probe: Redis goes down, every web pod is restarted in a loop, and the whole shop is down.
+#+end_warnblock
+
+** Compose or Kubernetes?
+
+#+ATTR_LATEX: :booktabs t :align p{4.2cm}p{4.4cm}p{4.6cm} :font \footnotesize
+| *Need*                  | *Compose*                  | *Kubernetes*                   |
+|-------------------------+----------------------------+--------------------------------|
+| Machines                | One                        | Many                           |
+| Container definition    | service                    | Deployment (pod template)      |
+| Find another container  | service name               | Service                        |
+| Data                    | named volume               | PersistentVolumeClaim          |
+| Settings                | =environment:=             | ConfigMap, Secret              |
+| Crash, dead machine     | restart on the same machine | rescheduled anywhere          |
+| New version             | stop, start                | rolling update, undo           |
+
+#+BEAMER: \vfill
+#+begin_keyblock
+Laptop, CI, one small server: Compose. Several servers, scaling, frequent releases: Kubernetes.
+#+end_keyblock
+
+* Wrap-up
+
+** Back to the four problems
+
+#+ATTR_LATEX: :booktabs t :align p{5.8cm}p{7.4cm} :font \footnotesize
+| *Problem*                                      | *Answer*                                        |
+|------------------------------------------------+-------------------------------------------------|
+| Two containers must find each other            | Compose: one file, the service name is the address |
+| Data disappears with the container             | Named volume, PersistentVolumeClaim             |
+| The tested image must reach the servers        | CI pushes to a registry, tagged with the commit |
+| One server dies, traffic grows, new versions   | Kubernetes: desired state, kept by control loops |
+
+#+BEAMER: \vfill
+#+begin_keyblock
+The whole application, from containers to servers, is now described in files, versioned and reviewed like the code.
+#+end_keyblock
+
+** What these tools do not solve
+
+#+ATTR_LATEX: :booktabs t :align p{3.6cm}p{9.6cm} :font \footnotesize
+| *Limit*                     | *Why*                                                          |
+|-----------------------------+----------------------------------------------------------------|
+| Complexity                  | Many objects and much YAML: a cost for a small team            |
+| Databases                   | Stateful services stay hard; teams often use a managed database |
+| Security                    | A cluster is a powerful target: access rights, secrets, images |
+| The servers themselves      | Someone must still create the machines and networks (next session) |
+| Knowing what happens        | Is the shop slow? Which pod fails? Monitoring (last session)   |
+
+#+BEAMER: \vfill
+#+begin_keyblock
+Choose the simplest tool that answers your problem: often Compose, sometimes Kubernetes.
+#+end_keyblock
+
+** Key takeaways
+
+1. A real application is several services: =compose.yaml= describes them, because a list of commands is the install document again
+2. Containers are disposable, data is not: *volumes*
+3. Good habits (outside configuration, no state in the app) let it be stopped, copied and moved
+4. A *registry* lets CI publish the tested image, so servers run exactly what was tested
+5. Kubernetes keeps a *desired state*: one loop handles crashes, dead nodes, scaling and updates
+6. Deployment keeps pods alive; Service gives them one address; probes say when they are ready
+
+** Today's lab and further reading
+
+*** Lab 6
+:PROPERTIES:
+:BEAMER_col: 0.45
+:BEAMER_env: block
+:END:
+
+*Part 1: Compose and a registry*
+- Add Redis, keep its data in a volume
+- Push the image to GHCR from CI
+
+*Part 2: Kubernetes*
+- Run the shop on a local cluster
+- Kill pods, scale, update, roll back
+
+*** Reading
+:PROPERTIES:
+:BEAMER_col: 0.55
+:BEAMER_env: block
+:END:
+
+- Docker documentation, "Docker Compose", =docs.docker.com=
+- Kubernetes documentation, "Learn Kubernetes Basics", =kubernetes.io=
+- B. Burns et al., /Kubernetes: Up and Running/, 3rd ed., O'Reilly, 2022
+
+** Next session
+
+#+begin_center
+\Large *Infrastructure as code with Terraform*
+
+\large Kubernetes runs on servers, networks and disks. \\
+Who creates them, and can we describe them in files too?
+#+end_center
