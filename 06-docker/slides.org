@@ -669,7 +669,7 @@ docker run -e VERSION=staging shop
 
 #+BEAMER: \vfill
 #+begin_keyblock
-Why? One image per environment would mean production runs an image nobody tested. Same image, different settings. Next session: the Twelve-Factor App makes it a rule.
+Why? One image per environment would mean production runs an image nobody tested. Same image, different settings.
 #+end_keyblock
 
 * Docker in the pipeline
@@ -692,7 +692,7 @@ Why? One image per environment would mean production runs an image nobody tested
       - run: docker run -d -p 8000:8000
                shop:${{ github.sha }}
       - run: curl --fail --retry 10
-               --retry-connrefused --retry-delay 1
+               --retry-all-errors --retry-delay 1
                http://localhost:8000/health
 #+end_example
 #+BEAMER: \normalsize
@@ -813,7 +813,7 @@ Docker removes the differences *between* machines. It does not make the software
 ** Next session
 
 #+begin_center
-\Large *Compose, registries and the Twelve-Factor App*
+\Large *Compose, registries and Kubernetes*
 
 \large The shop needs a database: two containers that must work together. \\
 Where do we store our images, and how do we configure them?

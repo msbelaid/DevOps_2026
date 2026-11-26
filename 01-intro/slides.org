@@ -556,7 +556,7 @@ A *continuous* loop: no "end of project", no hand-off. One team, one flow, const
 | Continuous Integration                           | GitHub Actions: build and test          |
 | Continuous Delivery and Deployment               | Release pipeline, artifacts             |
 | Containers                                       | Dockerfile, images, containers          |
-| Multi-container apps, registries, 12-factor      | Docker Compose, push from CI            |
+| Multi-container apps, registries                 | Docker Compose, push from CI            |
 | Orchestration                                    | Kubernetes: deployments, services       |
 | Infrastructure as Code                           | Terraform                               |
 | Monitoring and observability; wrap-up            | Prometheus and Grafana                  |
